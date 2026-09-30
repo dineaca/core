@@ -1007,8 +1007,10 @@ object YouTube {
         musicCarouselShelfRenderer?.let { HomePage.Section.fromMusicCarouselShelfRenderer(it) }
             ?: musicShelfRenderer?.let { HomePage.Section.fromMusicShelfRenderer(it) }
             ?: musicCardShelfRenderer?.let { HomePage.Section.fromMusicCardShelfRenderer(it) }
+            ?: gridRenderer?.let { HomePage.Section.fromGridRenderer(it) }
             ?: itemSectionRenderer?.contents.orEmpty().firstNotNullOfOrNull { content ->
                 content.musicShelfRenderer?.let { HomePage.Section.fromMusicShelfRenderer(it) }
+                    ?: content.gridRenderer?.let { HomePage.Section.fromGridRenderer(it) }
             }
 
     suspend fun home(
@@ -1315,17 +1317,32 @@ object YouTube {
         params: String?,
     ): Result<BrowseResult> =
         runCatching {
-            val response = innerTube.browse(WEB_REMIX, browseId = browseId, params = params).body<BrowseResponse>()
-            val browseItems =
+            // Account-only shelves need login; public browsing still honors useLoginForBrowse.
+            val requiresAccount = browseId.startsWith("FEmusic_library") ||
+                browseId == "FEmusic_liked_videos" ||
+                browseId == "FEmusic_liked_albums" ||
+                browseId == "FEmusic_liked_playlists" ||
+                browseId == "FEmusic_history"
+            val response = innerTube.browse(
+                WEB_REMIX,
+                browseId = browseId,
+                params = params,
+                setLogin = requiresAccount,
+            ).body<BrowseResponse>()
+            val primarySections =
                 response.contents
                     ?.singleColumnBrowseResultsRenderer
                     ?.tabs
-                    ?.firstOrNull()
-                    ?.tabRenderer
-                    ?.content
-                    ?.sectionListRenderer
-                    ?.contents
-                    ?.mapNotNull { content ->
+                    ?.firstNotNullOfOrNull { it.tabRenderer.content?.sectionListRenderer }
+                    ?: response.contents
+                        ?.twoColumnBrowseResultsRenderer
+                        ?.tabs
+                        ?.firstNotNullOfOrNull { it?.tabRenderer?.content?.sectionListRenderer }
+                    ?: response.contents?.sectionListRenderer
+            val secondarySections = response.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer
+            val browseItems =
+                (primarySections?.contents.orEmpty() + secondarySections?.contents.orEmpty())
+                    .mapNotNull { content ->
                         when {
                             content.gridRenderer != null -> {
                                 BrowseResult.Item(
@@ -1354,13 +1371,22 @@ object YouTube {
                                             ?.text,
                                     items =
                                         content.musicCarouselShelfRenderer.contents
-                                            .mapNotNull(MusicCarouselShelfRenderer.Content::musicTwoRowItemRenderer)
-                                            .mapNotNull(RelatedPage.Companion::fromMusicTwoRowItemRenderer),
+                                            .mapNotNull { item ->
+                                                item.musicTwoRowItemRenderer
+                                                    ?.let(RelatedPage.Companion::fromMusicTwoRowItemRenderer)
+                                                    ?: item.musicResponsiveListItemRenderer
+                                                        ?.let(LibraryPage.Companion::fromMusicResponsiveListItemRenderer)
+                                            },
                                 )
                             }
 
                             else -> {
-                                null
+                                content.libraryItems().takeIf { it.isNotEmpty() }?.let { items ->
+                                    BrowseResult.Item(
+                                        title = content.musicShelfRenderer?.title?.runs?.firstOrNull()?.text,
+                                        items = items,
+                                    )
+                                }
                             }
                         }
                     }.orEmpty()

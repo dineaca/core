@@ -10,8 +10,14 @@ package moe.rukamori.archivetune.innertube
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
 import moe.rukamori.archivetune.innertube.models.YouTubeClient
 import moe.rukamori.archivetune.innertube.models.response.PlayerResponse
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -23,8 +29,11 @@ import org.schabi.newpipe.extractor.exceptions.ParsingException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private class NewPipeDownloaderImpl(
     proxy: Proxy?,
@@ -73,16 +82,32 @@ private class NewPipeDownloaderImpl(
             requestBuilder.header("User-Agent", YouTubeClient.USER_AGENT_WEB)
         }
 
-        val response = client.newCall(requestBuilder.build()).execute()
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("NewPipe request interrupted")
+        // NewPipe requires a blocking downloader. Bridge interruption to Call.cancel(),
+        // including cancellation while the callback is reading the response body.
+        return runBlocking {
+            suspendCancellableCoroutine { continuation ->
+                val call = client.newCall(requestBuilder.build())
+                continuation.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        continuation.resumeWithException(e)
+                    }
 
-        if (response.code == 429) {
-            response.close()
-            throw ReCaptchaException("reCaptcha Challenge requested", url)
+                    override fun onResponse(call: Call, response: okhttp3.Response) {
+                        try {
+                            val result = response.use {
+                                if (it.code == 429) throw ReCaptchaException("reCaptcha Challenge requested", url)
+                                Response(it.code, it.message, it.headers.toMultimap(), it.body.string(), it.request.url.toString())
+                            }
+                            continuation.resume(result)
+                        } catch (failure: Exception) {
+                            continuation.resumeWithException(failure)
+                        }
+                    }
+                })
+            }
         }
-
-        val responseBodyToReturn = response.body.string()
-        val latestUrl = response.request.url.toString()
-        return Response(response.code, response.message, response.headers.toMultimap(), responseBodyToReturn, latestUrl)
     }
 }
 
@@ -92,9 +117,19 @@ object NewPipeUtils {
     }
 
     suspend fun getSignatureTimestamp(videoId: String): Result<Int> =
-        runCatching {
-            withJavaScriptPlayerCacheRecovery {
-                YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
+        runInterruptible(Dispatchers.IO) {
+            try {
+                Result.success(
+                    withJavaScriptPlayerCacheRecovery {
+                        YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
+                    },
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (interrupted: InterruptedException) {
+                throw interrupted
+            } catch (error: Exception) {
+                Result.failure(error)
             }
         }
 
@@ -103,7 +138,7 @@ object NewPipeUtils {
         videoId: String,
         client: YouTubeClient? = null,
         authState: PlaybackAuthState = YouTube.currentPlaybackAuthState(),
-    ): Result<String> {
+    ): Result<String> = runInterruptible(Dispatchers.IO) {
         try {
             val directUrl = format.url
             if (directUrl != null) {
@@ -114,7 +149,7 @@ object NewPipeUtils {
                         directUrl
                     }
 
-                return Result.success(
+                return@runInterruptible Result.success(
                     YouTube.appendGvsPoToken(
                         url = resolvedDirectUrl,
                         client = client,
@@ -126,7 +161,7 @@ object NewPipeUtils {
 
             val cipherString =
                 format.signatureCipher ?: format.cipher
-                    ?: return Result.failure(ParsingException("Could not find format url"))
+                    ?: return@runInterruptible Result.failure(ParsingException("Could not find format url"))
 
             val params = parseQueryString(cipherString)
             val obfuscatedSignature = params["s"] ?: throw ParsingException("Could not parse cipher signature")
@@ -144,7 +179,7 @@ object NewPipeUtils {
 
             val resolvedUrl = getUrlWithThrottlingParameterDeobfuscated(videoId, urlBuilder.buildString())
 
-            return Result.success(
+            Result.success(
                 YouTube.appendGvsPoToken(
                     url = resolvedUrl,
                     client = client,
@@ -154,8 +189,10 @@ object NewPipeUtils {
             )
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (interrupted: InterruptedException) {
+            throw interrupted
         } catch (error: Exception) {
-            return Result.failure(error)
+            Result.failure(error)
         }
     }
 
@@ -168,11 +205,13 @@ object NewPipeUtils {
         }
 
     private inline fun <T> withJavaScriptPlayerCacheRecovery(block: () -> T): T {
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("NewPipe extraction interrupted")
         try {
             return block()
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
+            if (Thread.currentThread().isInterrupted || error is InterruptedException) throw error
             if (!error.isStalePlayerJavaScriptFailure()) {
                 throw error
             }

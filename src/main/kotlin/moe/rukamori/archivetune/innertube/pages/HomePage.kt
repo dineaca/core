@@ -13,6 +13,7 @@ import moe.rukamori.archivetune.innertube.models.Artist
 import moe.rukamori.archivetune.innertube.models.ArtistItem
 import moe.rukamori.archivetune.innertube.models.BrowseEndpoint
 import moe.rukamori.archivetune.innertube.models.EpisodeItem
+import moe.rukamori.archivetune.innertube.models.GridRenderer
 import moe.rukamori.archivetune.innertube.models.MusicCarouselShelfRenderer
 import moe.rukamori.archivetune.innertube.models.MusicCardShelfRenderer
 import moe.rukamori.archivetune.innertube.models.MusicMultiRowListItemRenderer
@@ -145,6 +146,29 @@ data class HomePage(
                     label = renderer.subtitle.runs?.joinToString(separator = "") { it.text }?.takeIf(String::isNotBlank),
                     thumbnail = renderer.thumbnail.musicThumbnailRenderer?.getThumbnailUrl(),
                     endpoint = renderer.onTap.browseEndpoint,
+                    items = items,
+                )
+            }
+
+            fun fromGridRenderer(renderer: GridRenderer): Section? {
+                val title =
+                    renderer.header
+                        ?.gridHeaderRenderer
+                        ?.title
+                        ?.runs
+                        ?.firstOrNull()
+                        ?.text ?: return null
+                val items =
+                    renderer.items.mapNotNull { item ->
+                        item.musicTwoRowItemRenderer?.let { fromMusicTwoRowItemRenderer(it) }
+                    }
+                if (items.isEmpty()) return null
+
+                return Section(
+                    title = title,
+                    label = null,
+                    thumbnail = null,
+                    endpoint = null,
                     items = items,
                 )
             }

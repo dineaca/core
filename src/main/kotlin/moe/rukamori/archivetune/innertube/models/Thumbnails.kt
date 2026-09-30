@@ -11,7 +11,10 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class Thumbnails(
-    val thumbnails: List<Thumbnail>,
+    // Defaulted so a renderer whose `thumbnail` object omits the `thumbnails` array (seen in
+    // "From your library" grids) degrades to a thumbnail-less item instead of throwing
+    // MissingFieldException and aborting the entire browse response.
+    val thumbnails: List<Thumbnail> = emptyList(),
 )
 
 @Serializable
