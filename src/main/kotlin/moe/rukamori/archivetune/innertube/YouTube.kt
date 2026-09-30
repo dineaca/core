@@ -306,14 +306,7 @@ object YouTube {
 
             contents.forEach { content ->
                 content.musicCardShelfRenderer?.let { renderer ->
-                    topItems +=
-                        listOfNotNull(SearchSummaryPage.fromMusicCardShelfRenderer(renderer))
-                            .plus(
-                                renderer.contents
-                                    ?.mapNotNull { it.musicResponsiveListItemRenderer }
-                                    ?.mapNotNull { SearchSummaryPage.fromMusicResponsiveListItemRenderer(it) }
-                                    .orEmpty(),
-                            )
+                    topItems += SearchSummaryPage.itemsFromMusicCardShelfRenderer(renderer)
                     return@forEach
                 }
 
@@ -1013,6 +1006,27 @@ object YouTube {
                     ?: content.gridRenderer?.let { HomePage.Section.fromGridRenderer(it) }
             }
 
+    private fun List<HomePage.Section>.mergeAdjacentFeaturedCardSections(): List<HomePage.Section> =
+        fold(mutableListOf<HomePage.Section>()) { merged, section ->
+            val previous = merged.lastOrNull()
+            if (
+                previous?.featuredCards?.isNotEmpty() == true &&
+                section.featuredCards.isNotEmpty() &&
+                previous.title == section.title
+            ) {
+                merged[merged.lastIndex] =
+                    previous.copy(
+                        items = (previous.items + section.items).distinctBy { item -> item.id },
+                        featuredCards =
+                            (previous.featuredCards + section.featuredCards)
+                                .distinctBy(HomePage.Section.FeaturedCard::id),
+                    )
+            } else {
+                merged += section
+            }
+            merged
+        }
+
     suspend fun home(
         continuation: String? = null,
         params: String? = null,
@@ -1088,6 +1102,7 @@ object YouTube {
             sectionListRenderer.contents
                 .orEmpty()
                 .mapNotNull { it.toHomeSection() }
+                .mergeAdjacentFeaturedCardSections()
         val chips =
             sectionListRenderer.header
                 ?.chipCloudRenderer
@@ -1105,6 +1120,7 @@ object YouTube {
                     ?.sectionListContinuation
                     ?.contents
                     ?.mapNotNull { it.toHomeSection() }
+                    ?.mergeAdjacentFeaturedCardSections()
                     .orEmpty()
             val nextContinuation =
                 if (sections.isEmpty()) {
@@ -1461,21 +1477,32 @@ object YouTube {
                     setLogin = true,
                 ).body<BrowseResponse>()
 
-        val tabs = response.contents?.singleColumnBrowseResultsRenderer?.tabs
-
-        val contents =
-            if (tabs != null && tabIndex >= 0 && tabIndex < tabs.size) {
-                tabs[tabIndex]
-                    .tabRenderer.content
-                    ?.sectionListRenderer
-                    ?.contents
-                    .orEmpty()
-            } else {
-                emptyList()
-            }
+        val responseContents = checkNotNull(response.contents) { "Library response has no contents: $browseId" }
+        val tabs = responseContents.singleColumnBrowseResultsRenderer?.tabs
+            ?: responseContents.twoColumnBrowseResultsRenderer?.tabs.orEmpty().filterNotNull()
+        val requestedSection = tabs.getOrNull(tabIndex)?.tabRenderer?.content?.sectionListRenderer
+        val fallbackTabIndex = if (tabs.size < 3) 1 else 2
+        val primarySection =
+            requestedSection
+                ?: tabs.getOrNull(fallbackTabIndex)?.tabRenderer?.content?.sectionListRenderer
+        val sections = buildList {
+            primarySection?.let(::add)
+            responseContents.sectionListRenderer?.let(::add)
+            responseContents.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer?.let(::add)
+        }
+        check(sections.isNotEmpty()) { "Library response has no library section: $browseId" }
+        val contents = sections.flatMap { it.contents.orEmpty() }
         LibraryPage(
-            items = contents.flatMap { it.libraryItems() },
-            continuation = contents.firstNotNullOfOrNull { it.libraryContinuation() },
+            items = contents.flatMap { it.libraryItems() }.distinctBy { it.id },
+            continuation = contents.firstNotNullOfOrNull { it.libraryContinuation() }
+                ?: sections.firstNotNullOfOrNull { it.continuations?.getContinuation() },
+            title =
+                response.header
+                    ?.musicHeaderRenderer
+                    ?.title
+                    ?.runs
+                    ?.joinToString(separator = "") { it.text }
+                    ?.takeIf(String::isNotBlank),
         )
     }
 
@@ -1513,29 +1540,33 @@ object YouTube {
                     .orEmpty()
                     .mapNotNull(MusicShelfRenderer.Content::musicResponsiveListItemRenderer)
                     .mapNotNull { LibraryPage.fromMusicResponsiveListItemRenderer(it) }
-            val items = sectionItems + gridItems + shelfItems + playlistShelfItems
+            val actionContents = response.onResponseReceivedActions.orEmpty()
+                .flatMap { it.appendContinuationItemsAction?.continuationItems.orEmpty() }
+            check(contents != null || response.onResponseReceivedActions != null) {
+                "Library continuation response has no contents"
+            }
+            val actionItems = actionContents.mapNotNull { it.musicResponsiveListItemRenderer }
+                .mapNotNull { LibraryPage.fromMusicResponsiveListItemRenderer(it) }
+            val items = sectionItems + gridItems + shelfItems + playlistShelfItems + actionItems
             LibraryContinuationPage(
                 items = items,
                 continuation =
-                    if (items.isEmpty()) {
-                        null
-                    } else {
-                        sectionContents.firstNotNullOfOrNull { it.libraryContinuation() }
-                            ?: contents?.sectionListContinuation?.continuations?.getContinuation()
-                            ?: contents?.gridContinuation?.continuations?.getContinuation()
-                            ?: contents
-                                ?.musicShelfContinuation
-                                ?.contents
-                                .orEmpty()
-                                .getContinuation()
-                            ?: contents?.musicShelfContinuation?.continuations?.getContinuation()
-                            ?: contents
-                                ?.musicPlaylistShelfContinuation
-                                ?.contents
-                                .orEmpty()
-                                .getContinuation()
-                            ?: contents?.musicPlaylistShelfContinuation?.continuations?.getContinuation()
-                    },
+                    sectionContents.firstNotNullOfOrNull { it.libraryContinuation() }
+                        ?: contents?.sectionListContinuation?.continuations?.getContinuation()
+                        ?: contents?.gridContinuation?.continuations?.getContinuation()
+                        ?: contents
+                            ?.musicShelfContinuation
+                            ?.contents
+                            .orEmpty()
+                            .getContinuation()
+                        ?: contents?.musicShelfContinuation?.continuations?.getContinuation()
+                        ?: contents
+                            ?.musicPlaylistShelfContinuation
+                            ?.contents
+                            .orEmpty()
+                            .getContinuation()
+                        ?: contents?.musicPlaylistShelfContinuation?.continuations?.getContinuation()
+                        ?: actionContents.getContinuation(),
             )
         }
 
@@ -2685,6 +2716,7 @@ object YouTube {
             val FILTER_VIDEO = SearchFilter("EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D")
             val FILTER_ALBUM = SearchFilter("EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D")
             val FILTER_ARTIST = SearchFilter("EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D")
+            val FILTER_PODCAST = SearchFilter("EgWKAQJQAWoKEAkQChAFEAMQBA%3D%3D")
             val FILTER_FEATURED_PLAYLIST = SearchFilter("EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D")
             val FILTER_COMMUNITY_PLAYLIST = SearchFilter("EgeKAQQoAEABagoQAxAEEAoQCRAF")
         }
