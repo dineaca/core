@@ -22,6 +22,12 @@ data class LibraryPage(
     val items: List<YTItem>,
     val continuation: String?,
     val title: String? = null,
+    /**
+     * False when [completed] stopped early (a continuation kept failing, repeated, returned
+     * nothing, or the page limit was hit): [items] is then only a prefix of the library.
+     * Callers that remove local entries missing from [items] must skip that step.
+     */
+    val isComplete: Boolean = true,
 ) {
     companion object {
         fun fromMusicTwoRowItemRenderer(renderer: MusicTwoRowItemRenderer): YTItem? {

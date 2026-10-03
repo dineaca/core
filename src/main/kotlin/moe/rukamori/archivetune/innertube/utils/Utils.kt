@@ -8,6 +8,7 @@
 package moe.rukamori.archivetune.innertube.utils
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import moe.rukamori.archivetune.innertube.YouTube
 import moe.rukamori.archivetune.innertube.models.distinctByPlaylistEntry
 import moe.rukamori.archivetune.innertube.pages.LibraryPage
@@ -15,7 +16,17 @@ import moe.rukamori.archivetune.innertube.pages.PlaylistContinuationPage
 import moe.rukamori.archivetune.innertube.pages.PlaylistPage
 import java.security.MessageDigest
 
-private const val LIBRARY_COMPLETION_MAX_REQUESTS = 500
+private const val COMPLETION_MAX_REQUESTS = 500
+
+/** Attempts per continuation page, so a single network hiccup does not end the walk. */
+private const val CONTINUATION_ATTEMPTS = 3
+private const val CONTINUATION_RETRY_BASE_DELAY_MILLIS = 750L
+
+/**
+ * Consecutive empty pages (that still point to a next page) after which the walk stops and the
+ * list is reported as partial, instead of following a token chain that yields nothing.
+ */
+private const val MAX_CONSECUTIVE_EMPTY_PAGES = 2
 
 @JvmName("completedLibrary")
 suspend fun Result<PlaylistPage>.completed(): Result<PlaylistPage> =
@@ -26,61 +37,115 @@ suspend fun Result<PlaylistPage>.completed(): Result<PlaylistPage> =
         }
     }.onFailure { if (it is CancellationException) throw it }
 
+/**
+ * Loads every continuation of [page]. A failed page is retried; if it keeps failing, or the
+ * walk repeats a token, keeps returning empty pages, or hits the page limit, the songs loaded so
+ * far are returned with [PlaylistPage.isComplete] = false instead of failing the whole request.
+ * Only a failure of the first page (the receiver) fails the result.
+ */
 internal suspend fun completePlaylistPage(
     page: PlaylistPage,
     fetchContinuationPage: suspend (String) -> PlaylistContinuationPage?,
 ): PlaylistPage {
     val songs = page.songs.toMutableList()
-    var continuation =
-        page.songsContinuation.normalizedContinuation()
-            ?: page.continuation.normalizedContinuation()
-    val seenContinuations = mutableSetOf<String>()
-    var requestCount = 0
-    val maxRequests = 500
-
-    while (continuation != null && requestCount < maxRequests) {
-        check(seenContinuations.add(continuation)) { "Repeated playlist continuation" }
-        requestCount++
-
-        val continuationPage = checkNotNull(fetchContinuationPage(continuation)) {
-            "Playlist continuation could not be loaded"
-        }
-        songs += continuationPage.songs
-
-        continuation = continuationPage.continuation.normalizedContinuation()
-    }
-
-    check(continuation == null) { "Playlist continuation limit exceeded" }
+    val complete =
+        walkContinuations(
+            first = page.songsContinuation.normalizedContinuation() ?: page.continuation.normalizedContinuation(),
+            fetch = { continuation ->
+                fetchContinuationPage(continuation)?.let { next ->
+                    songs += next.songs
+                    ContinuationStep(entries = next.songs.size, next = next.continuation.normalizedContinuation())
+                }
+            },
+        )
     return page.copy(
         songs = songs.distinctByPlaylistEntry(),
         songsContinuation = null,
         continuation = null,
+        isComplete = complete,
     )
 }
 
+/**
+ * Loads every continuation of a library page with the same tolerance as playlists: a partial
+ * library is returned with [LibraryPage.isComplete] = false rather than failing on one bad page.
+ */
 @JvmName("completedPlaylist")
 suspend fun Result<LibraryPage>.completed(): Result<LibraryPage> =
     runCatching {
         val page = getOrThrow()
         val items = page.items.toMutableList()
-        var continuation = page.continuation.normalizedContinuation()
-        val seenContinuations = mutableSetOf<String>()
-        var requestCount = 0
-        val maxRequests = LIBRARY_COMPLETION_MAX_REQUESTS
-
-        while (continuation != null && requestCount < maxRequests) {
-            check(seenContinuations.add(continuation)) { "Repeated library continuation" }
-            requestCount++
-            val continuationPage = YouTube.libraryContinuation(continuation).getOrThrow()
-            items += continuationPage.items
-            continuation = continuationPage.continuation.normalizedContinuation()
-        }
-        check(continuation == null) { "Library continuation limit exceeded" }
+        val complete =
+            walkContinuations(
+                first = page.continuation.normalizedContinuation(),
+                fetch = { continuation ->
+                    val next = YouTube.libraryContinuation(continuation).getOrThrow()
+                    items += next.items
+                    ContinuationStep(entries = next.items.size, next = next.continuation.normalizedContinuation())
+                },
+            )
         page.copy(
             items = items.distinctBy { it.id },
             continuation = null,
+            isComplete = complete,
         )
     }.onFailure { if (it is CancellationException) throw it }
+
+private class ContinuationStep(
+    val entries: Int,
+    val next: String?,
+)
+
+/**
+ * Follows continuation tokens from [first]. [fetch] loads one page (appending its entries) and
+ * returns the next token, or null/throws when the page could not be loaded.
+ *
+ * @return true when the walk reached the real end; false when it stopped early and the caller
+ *   holds only part of the list.
+ */
+private suspend fun walkContinuations(
+    first: String?,
+    fetch: suspend (String) -> ContinuationStep?,
+): Boolean {
+    var continuation = first
+    val seenContinuations = mutableSetOf<String>()
+    var requestCount = 0
+    var consecutiveEmptyPages = 0
+
+    while (continuation != null) {
+        // Page limit hit or YouTube looping on a token: keep what was loaded, flag it as partial.
+        if (requestCount >= COMPLETION_MAX_REQUESTS || !seenContinuations.add(continuation)) return false
+        requestCount++
+
+        // Still failing after the retries: keep the partial list instead of failing everything.
+        val step = fetchWithRetry(continuation, fetch) ?: return false
+        if (step.entries == 0) {
+            consecutiveEmptyPages++
+            if (consecutiveEmptyPages >= MAX_CONSECUTIVE_EMPTY_PAGES && step.next != null) return false
+        } else {
+            consecutiveEmptyPages = 0
+        }
+        continuation = step.next
+    }
+    return true
+}
+
+private suspend fun fetchWithRetry(
+    continuation: String,
+    fetch: suspend (String) -> ContinuationStep?,
+): ContinuationStep? {
+    repeat(CONTINUATION_ATTEMPTS) { attempt ->
+        try {
+            fetch(continuation)?.let { return it }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (@Suppress("UNUSED_PARAMETER") ignored: Exception) {
+            // Retried below; the final outcome is reported through the page's isComplete flag.
+        }
+        if (attempt < CONTINUATION_ATTEMPTS - 1) delay(CONTINUATION_RETRY_BASE_DELAY_MILLIS * (attempt + 1))
+    }
+    return null
+}
 
 fun ByteArray.toHex(): String = joinToString(separator = "") { eachByte -> "%02x".format(eachByte) }
 

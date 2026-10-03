@@ -26,6 +26,12 @@ data class PlaylistPage(
     val songs: List<SongItem>,
     val songsContinuation: String?,
     val continuation: String?,
+    /**
+     * False when [completed] stopped early (a continuation kept failing, repeated, returned
+     * nothing, or the page limit was hit): [songs] is then only a prefix of the playlist.
+     * Callers that remove local entries missing from [songs] must skip that step.
+     */
+    val isComplete: Boolean = true,
 ) {
     companion object {
         fun fromMusicResponsiveListItemRenderer(
