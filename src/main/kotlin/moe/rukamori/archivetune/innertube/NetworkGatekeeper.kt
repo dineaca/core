@@ -25,9 +25,9 @@ object NetworkGatekeeper : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         if (connectionBlocked.get()) {
             throw IOException(
-                "Connection blocked by ArchiveTune Remote. This app could not be verified as an " +
-                    "official ArchiveTune build. Install an official build from " +
-                    "https://github.com/rukamori/ArchiveTune or https://t.me/ArchiveTuneGC.",
+                "Connection blocked by MaxTune Remote. This app could not be verified as an " +
+                    "official MaxTune build. Install an official build from " +
+                    "https://github.com/dineaca/MaxTune or https://t.me/maxtune.",
             )
         }
         return chain.proceed(chain.request())
