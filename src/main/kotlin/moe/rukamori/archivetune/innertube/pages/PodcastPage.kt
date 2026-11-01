@@ -61,7 +61,7 @@ data class PodcastPage(
                 )
             val secondarySection =
                 response.contents
-                    ?.twoColumnBrowseResultsRenderer
+                    .twoColumnBrowseResultsRenderer
                     ?.secondaryContents
                     ?.sectionListRenderer
             val shelf = secondarySection?.contents.orEmpty().firstNotNullOfOrNull { it.musicShelfRenderer }
@@ -130,7 +130,7 @@ internal fun MusicMultiRowListItemRenderer.toEpisodeItem(): EpisodeItem? {
         id = videoId,
         browseId =
             title
-                ?.runs
+                .runs
                 ?.firstNotNullOfOrNull { it.navigationEndpoint?.browseEndpoint }
                 ?.takeIf { it.isPodcastEpisodeEndpoint }
                 ?.browseId,
