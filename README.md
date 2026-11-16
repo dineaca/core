@@ -5,7 +5,7 @@
   <p align="center">
     <strong>InnerTube API client for YouTube Music.</strong>
     <br />
-    <em>The core library powering <a href="https://github.com/dineaca/MaxTune">MaxTune</a> — a high-performance, privacy-focused YouTube Music client for Android.</em>
+    <em>The core library powering <a href="https://github.com/dineaca/MaxTune">MaxTune</a> — a reliable, thoughtfully polished YouTube Music client for Android, built to your taste.</em>
   </p>
 
   <p align="center">
