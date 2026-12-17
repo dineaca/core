@@ -32,7 +32,7 @@ data class SectionListRenderer(
                 @Serializable
                 data class ChipCloudChipRenderer(
                     val isSelected: Boolean = false,
-                    val navigationEndpoint: NavigationEndpoint,
+                    val navigationEndpoint: NavigationEndpoint = NavigationEndpoint(),
                     val onDeselectedCommand: NavigationEndpoint? = null,
                     // The close button doesn't have the following two fields
                     val text: Runs? = null,
@@ -55,6 +55,7 @@ data class SectionListRenderer(
         val musicEditablePlaylistDetailHeaderRenderer: MusicEditablePlaylistDetailHeaderRenderer? = null,
         val gridRenderer: GridRenderer? = null,
         val itemSectionRenderer: ItemSectionRenderer? = null,
+        val continuationItemRenderer: ContinuationItemRenderer? = null,
     )
 
     @Serializable

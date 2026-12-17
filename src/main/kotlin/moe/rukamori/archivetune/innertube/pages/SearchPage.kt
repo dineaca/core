@@ -171,6 +171,7 @@ object SearchPage {
                     title = title,
                     author = playlistMetadata.playlistAuthor(),
                     songCountText = playlistMetadata.lastText(),
+                    viewCount = playlistMetadata.viewCount(),
                     thumbnail = thumbnail?.normalizedUrl,
                     thumbnailWidth = thumbnail?.width,
                     thumbnailHeight = thumbnail?.height,
@@ -260,8 +261,10 @@ private fun List<List<Run>>.durationText(): String? {
     return null
 }
 
-private fun List<List<Run>>.podcastArtist(): Artist? =
-    asSequence()
+private fun List<List<Run>>.podcastArtist(): Artist? {
+    val show = asSequence().flatten().firstOrNull { it.navigationEndpoint?.browseEndpoint?.isPodcastShowEndpoint == true }
+    if (show != null) return Artist(name = show.text, id = show.navigationEndpoint?.browseEndpoint?.browseId)
+    return asSequence()
         .flatten()
         .firstNotNullOfOrNull { run ->
             run.navigationEndpoint
@@ -269,6 +272,7 @@ private fun List<List<Run>>.podcastArtist(): Artist? =
                 ?.takeIf { it.isPodcastShowEndpoint || it.isArtistEndpoint || it.browseId.startsWith("UC") }
                 ?.let { Artist(name = run.text, id = it.browseId) }
         }
+}
 
 private fun List<List<Run>>.firstTextExcludingDuration(): String? =
     asSequence()
@@ -299,7 +303,16 @@ private fun List<List<Run>>.viewCountText(): String? =
 private fun List<List<Run>>.viewCount(): Long? = viewCountText()?.let(::parseViewCount)
 
 private fun parseViewCount(text: String): Long? {
-    val match = ViewCountRegex.find(text) ?: return null
+    val timecodeRanges = TimecodeRegex.findAll(text).map { it.range }.toList()
+    val match =
+        ViewCountRegex
+            .findAll(text)
+            .lastOrNull { viewCountMatch ->
+                timecodeRanges.none { timecodeRange ->
+                    viewCountMatch.range.first <= timecodeRange.last &&
+                        timecodeRange.first <= viewCountMatch.range.last
+                }
+            } ?: return null
     val numberText = match.groupValues[1]
     val suffix = match.groupValues[2].uppercase()
     val value =
@@ -336,3 +349,4 @@ private fun List<List<Run>>.lastText(): String? =
         ?.takeIf { it.isNotBlank() }
 
 private val ViewCountRegex = Regex("""([\d.,]+)\s*([KMB]?)""", RegexOption.IGNORE_CASE)
+private val TimecodeRegex = Regex("""(?:\d+:)?\d{1,2}:\d{2}""")

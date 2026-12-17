@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -33,6 +34,7 @@ import moe.rukamori.archivetune.innertube.models.AlbumItem
 import moe.rukamori.archivetune.innertube.models.Artist
 import moe.rukamori.archivetune.innertube.models.ArtistItem
 import moe.rukamori.archivetune.innertube.models.BrowseEndpoint
+import moe.rukamori.archivetune.innertube.models.BrowseEndpoint.BrowseEndpointContextSupportedConfigs.BrowseEndpointContextMusicConfig.Companion.MUSIC_PAGE_TYPE_TRACK_LYRICS
 import moe.rukamori.archivetune.innertube.models.EpisodeItem
 import moe.rukamori.archivetune.innertube.models.GridRenderer
 import moe.rukamori.archivetune.innertube.models.MediaInfo
@@ -86,6 +88,7 @@ import moe.rukamori.archivetune.innertube.pages.MoodAndGenres
 import moe.rukamori.archivetune.innertube.pages.NewReleaseAlbumPage
 import moe.rukamori.archivetune.innertube.pages.NextPage
 import moe.rukamori.archivetune.innertube.pages.NextResult
+import moe.rukamori.archivetune.innertube.pages.QueueChip
 import moe.rukamori.archivetune.innertube.pages.PlaylistContinuationPage
 import moe.rukamori.archivetune.innertube.pages.PlaylistPage
 import moe.rukamori.archivetune.innertube.pages.PodcastPage
@@ -97,9 +100,11 @@ import moe.rukamori.archivetune.innertube.pages.SearchSummary
 import moe.rukamori.archivetune.innertube.pages.SearchSummaryPage
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.dnsoverhttps.DnsOverHttps
 import java.net.Proxy
+import java.util.Locale
 import kotlin.random.Random
 
 /**
@@ -111,6 +116,7 @@ object YouTube {
     private const val BROWSE_ID_NEW_RELEASE_ALBUMS = "FEmusic_new_releases_albums"
     private const val BROWSE_ID_NEW_RELEASES = "FEmusic_new_releases"
     private const val BROWSE_ID_MOODS_AND_GENRES = "FEmusic_moods_and_genres"
+    private const val LYRICS_BROWSE_ID_PREFIX = "MPLYt"
     private const val PLAYLIST_EDIT_STATUS_SUCCEEDED = "STATUS_SUCCEEDED"
     private val playlistCoverResponseJson = Json { ignoreUnknownKeys = true }
 
@@ -121,6 +127,7 @@ object YouTube {
             supportsCookieAuthentication = true,
         )
     private val mutableAuthState = MutableStateFlow(PlaybackAuthState.EMPTY)
+    private val authStateLock = Any()
 
     val authStateFlow: StateFlow<PlaybackAuthState> = mutableAuthState.asStateFlow()
 
@@ -134,9 +141,15 @@ object YouTube {
     var authState: PlaybackAuthState
         get() = mutableAuthState.value
         set(value) {
-            val normalized = value.normalized()
-            mutableAuthState.value = normalized
-            innerTube.applyAuthState(normalized)
+            updateAuthState { value }
+        }
+
+    fun updateAuthState(transform: (PlaybackAuthState) -> PlaybackAuthState): PlaybackAuthState =
+        synchronized(authStateLock) {
+            val updated = transform(mutableAuthState.value).normalized()
+            mutableAuthState.value = updated
+            innerTube.applyAuthState(updated)
+            updated
         }
 
     var locale: YouTubeLocale
@@ -147,42 +160,43 @@ object YouTube {
     var visitorData: String?
         get() = authState.visitorData
         set(value) {
-            authState = authState.copy(visitorData = value)
+            updateAuthState { it.copy(visitorData = value) }
         }
     var dataSyncId: String?
         get() = authState.dataSyncId
         set(value) {
-            authState = authState.copy(dataSyncId = value)
+            updateAuthState { it.copy(dataSyncId = value) }
         }
     var cookie: String?
         get() = authState.cookie
         set(value) {
-            authState = authState.copy(cookie = value)
+            updateAuthState { it.copy(cookie = value) }
         }
     var poToken: String?
         get() = authState.poToken
         set(value) {
-            authState = authState.copy(poToken = value)
+            updateAuthState { it.copy(poToken = value) }
         }
     var webClientPoTokenEnabled: Boolean
         get() = authState.webClientPoTokenEnabled
         set(value) {
-            authState = authState.copy(webClientPoTokenEnabled = value)
+            updateAuthState { it.copy(webClientPoTokenEnabled = value) }
         }
     var poTokenGvs: String?
         get() = authState.poTokenGvs ?: authState.poTokenGvsSession
         set(value) {
-            authState =
-                authState.copy(
+            updateAuthState {
+                it.copy(
                     poTokenGvs = null,
                     poTokenGvsSession = value,
                     poTokenGvsVideoId = null,
                 )
+            }
         }
     var poTokenPlayer: String?
         get() = authState.poTokenPlayer
         set(value) {
-            authState = authState.copy(poTokenPlayer = value)
+            updateAuthState { it.copy(poTokenPlayer = value) }
         }
     var proxy: Proxy?
         get() = innerTube.proxy
@@ -1287,14 +1301,22 @@ object YouTube {
             block()
         } catch (e: Throwable) {
             if (!shouldRetryPlaylistMutationWithoutDelegatedContext(initialAuthState, e)) throw e
-            val fallbackAuthState = authState.copy(dataSyncId = null)
-            authState = fallbackAuthState
+            updateAuthState { current ->
+                if (current.cookie == initialAuthState.cookie && current.dataSyncId == initialAuthState.dataSyncId) {
+                    current.copy(dataSyncId = null)
+                } else {
+                    current
+                }
+            }
             try {
                 block()
             } finally {
-                val currentAuthState = authState
-                if (currentAuthState.fingerprint == fallbackAuthState.fingerprint) {
-                    authState = currentAuthState.copy(dataSyncId = initialAuthState.dataSyncId)
+                updateAuthState { current ->
+                    if (current.cookie == initialAuthState.cookie && current.dataSyncId == null) {
+                        current.copy(dataSyncId = initialAuthState.dataSyncId)
+                    } else {
+                        current
+                    }
                 }
             }
         }
@@ -1345,7 +1367,7 @@ object YouTube {
                 params = params,
                 setLogin = requiresAccount,
             ).body<BrowseResponse>()
-            val primarySections =
+            val sectionList =
                 response.contents
                     ?.singleColumnBrowseResultsRenderer
                     ?.tabs
@@ -1355,9 +1377,12 @@ object YouTube {
                         ?.tabs
                         ?.firstNotNullOfOrNull { it?.tabRenderer?.content?.sectionListRenderer }
                     ?: response.contents?.sectionListRenderer
-            val secondarySections = response.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer
-            val browseItems =
-                (primarySections?.contents.orEmpty() + secondarySections?.contents.orEmpty())
+            val secondarySection = response.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer
+            val sectionContents = sectionList?.contents.orEmpty() + secondarySection?.contents.orEmpty()
+            val browseItems = if (!requiresAccount) {
+                BrowseResult.sections(sectionContents)
+            } else {
+                sectionContents
                     .mapNotNull { content ->
                         when {
                             content.gridRenderer != null -> {
@@ -1405,15 +1430,14 @@ object YouTube {
                                 }
                             }
                         }
-                    }.orEmpty()
+                    }
+            }
             BrowseResult(
-                title =
-                    response.header
-                        ?.musicHeaderRenderer
-                        ?.title
-                        ?.runs
-                        ?.firstOrNull()
-                        ?.text,
+                title = (response.header?.musicHeaderRenderer?.title
+                    ?: response.header?.musicVisualHeaderRenderer?.title
+                    ?: response.header?.musicImmersiveHeaderRenderer?.title
+                    ?: response.header?.musicDetailHeaderRenderer?.title)
+                    ?.runs?.joinToString("") { it.text },
                 thumbnail =
                     response.header
                         ?.musicImmersiveHeaderRenderer
@@ -1462,7 +1486,21 @@ object YouTube {
                             .mapNotNull { it.thumbnail }
                             .firstOrNull(),
                 items = browseItems,
+                continuation = sectionList?.continuations?.getContinuation()
+                    ?: sectionList?.contents?.firstNotNullOfOrNull {
+                        it.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token
+                    }
+                    ?: secondarySection?.continuations?.getContinuation()
+                    ?: secondarySection?.contents?.firstNotNullOfOrNull {
+                        it.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token
+                    },
             )
+        }
+
+    suspend fun browseContinuation(continuation: String): Result<BrowseResult> =
+        runCatching {
+            val response = innerTube.browse(WEB_REMIX, continuation = continuation).body<BrowseResponse>()
+            BrowseResult.fromContinuation(response)
         }
 
     suspend fun library(
@@ -2261,38 +2299,69 @@ object YouTube {
                         endpoint.params,
                         continuation,
                     ).body<NextResponse>()
+            val queueRenderer = response.contents.singleColumnMusicWatchNextResultsRenderer
+                ?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs?.firstOrNull()
+                ?.tabRenderer?.content?.musicQueueRenderer
+            val queueChips = queueRenderer?.subHeaderChipCloud?.chipCloudRenderer?.chips
+                .orEmpty().mapIndexedNotNull { index, chip ->
+                    val renderer = chip.chipCloudChipRenderer
+                    val label = (renderer.text?.runs?.joinToString("") { it.text } ?: renderer.text?.simpleText)
+                        ?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+                    val command = (renderer.navigationEndpoint.queueWatchEndpoint ?: renderer.onDeselectedCommand?.queueWatchEndpoint)
+                        ?.takeIf { !it.videoId.isNullOrBlank() || !it.playlistId.isNullOrBlank() }
+                        ?: return@mapIndexedNotNull null
+                    QueueChip(
+                        id = "${renderer.uniqueId.orEmpty()}:$index",
+                        title = label,
+                        selected = renderer.isSelected,
+                        endpoint = command,
+                        deselectEndpoint = renderer.onDeselectedCommand?.queueWatchEndpoint,
+                    )
+                }
+            val watchNextTabs = response.contents.singleColumnMusicWatchNextResultsRenderer
+                ?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs
+            val lyricsEndpoint =
+                watchNextTabs
+                    ?.mapNotNull { it.tabRenderer.endpoint?.browseEndpoint }
+                    ?.firstOrNull { browseEndpoint ->
+                        browseEndpoint.browseId.startsWith(LYRICS_BROWSE_ID_PREFIX) ||
+                            browseEndpoint.browseEndpointContextSupportedConfigs
+                                ?.browseEndpointContextMusicConfig
+                                ?.pageType == MUSIC_PAGE_TYPE_TRACK_LYRICS
+                    } ?: watchNextTabs?.getOrNull(1)?.tabRenderer?.endpoint?.browseEndpoint
+            val relatedEndpoint = watchNextTabs?.getOrNull(2)?.tabRenderer?.endpoint?.browseEndpoint
+            val title = queueRenderer?.header?.musicQueueHeaderRenderer?.subtitle?.runs?.firstOrNull()?.text
             val playlistPanelRenderer =
                 response.continuationContents?.playlistPanelContinuation
-                    ?: response.contents.singleColumnMusicWatchNextResultsRenderer
-                        ?.tabbedRenderer
-                        ?.watchNextTabbedResultsRenderer
-                        ?.tabs
-                        ?.get(0)
-                        ?.tabRenderer
-                        ?.content
-                        ?.musicQueueRenderer
-                        ?.content
-                        ?.playlistPanelRenderer!!
-            val title =
-                response.contents.singleColumnMusicWatchNextResultsRenderer
-                    ?.tabbedRenderer
-                    ?.watchNextTabbedResultsRenderer
-                    ?.tabs
-                    ?.get(0)
-                    ?.tabRenderer
-                    ?.content
-                    ?.musicQueueRenderer
-                    ?.header
-                    ?.musicQueueHeaderRenderer
-                    ?.subtitle
-                    ?.runs
-                    ?.firstOrNull()
-                    ?.text
+                    ?: queueRenderer?.content?.playlistPanelRenderer
+            if (playlistPanelRenderer == null) {
+                val seedVideoId = endpoint.videoId?.takeIf { it.isNotBlank() }
+                if (followAutomixPreview && continuation == null && endpoint.playlistId.isNullOrBlank() && seedVideoId != null) {
+                    return@runCatching next(
+                        endpoint = WatchEndpoint(videoId = seedVideoId, playlistId = "RDAMVM$seedVideoId"),
+                        followAutomixPreview = false,
+                    ).getOrThrow().let { result ->
+                        result.copy(
+                            lyricsEndpoint = result.lyricsEndpoint ?: lyricsEndpoint,
+                            relatedEndpoint = result.relatedEndpoint ?: relatedEndpoint,
+                            queueChips = result.queueChips.ifEmpty { queueChips },
+                        )
+                    }
+                }
+                return@runCatching NextResult(
+                    title = title,
+                    items = emptyList(),
+                    lyricsEndpoint = lyricsEndpoint,
+                    relatedEndpoint = relatedEndpoint,
+                    continuation = null,
+                    endpoint = endpoint,
+                    queueChips = queueChips,
+                )
+            }
             val items =
                 playlistPanelRenderer.contents.mapNotNull { content ->
-                    content.playlistPanelVideoRenderer
-                        ?.let(NextPage::fromPlaylistPanelVideoRenderer)
-                        ?.let { it to content.playlistPanelVideoRenderer.selected }
+                    val renderer = content.primaryVideoRenderer ?: return@mapNotNull null
+                    NextPage.fromPlaylistPanelVideoRenderer(renderer)?.let { it to renderer.selected }
                 }
             val songs = items.map { it.first }
             val currentIndex = items.indexOfFirst { it.second }.takeIf { it != -1 }
@@ -2311,28 +2380,11 @@ object YouTube {
                             result.copy(
                                 title = title,
                                 items = songs + result.items,
-                                lyricsEndpoint =
-                                    response.contents.singleColumnMusicWatchNextResultsRenderer
-                                        ?.tabbedRenderer
-                                        ?.watchNextTabbedResultsRenderer
-                                        ?.tabs
-                                        ?.getOrNull(
-                                            1,
-                                        )?.tabRenderer
-                                        ?.endpoint
-                                        ?.browseEndpoint,
-                                relatedEndpoint =
-                                    response.contents.singleColumnMusicWatchNextResultsRenderer
-                                        ?.tabbedRenderer
-                                        ?.watchNextTabbedResultsRenderer
-                                        ?.tabs
-                                        ?.getOrNull(
-                                            2,
-                                        )?.tabRenderer
-                                        ?.endpoint
-                                        ?.browseEndpoint,
+                                lyricsEndpoint = lyricsEndpoint,
+                                relatedEndpoint = relatedEndpoint,
                                 currentIndex = currentIndex,
                                 endpoint = watchPlaylistEndpoint,
+                                queueChips = result.queueChips.ifEmpty { queueChips },
                             )
                         }
                     }
@@ -2341,33 +2393,55 @@ object YouTube {
                 title = title,
                 items = songs,
                 currentIndex = currentIndex,
-                lyricsEndpoint =
-                    response.contents.singleColumnMusicWatchNextResultsRenderer
-                        ?.tabbedRenderer
-                        ?.watchNextTabbedResultsRenderer
-                        ?.tabs
-                        ?.getOrNull(
-                            1,
-                        )?.tabRenderer
-                        ?.endpoint
-                        ?.browseEndpoint,
-                relatedEndpoint =
-                    response.contents.singleColumnMusicWatchNextResultsRenderer
-                        ?.tabbedRenderer
-                        ?.watchNextTabbedResultsRenderer
-                        ?.tabs
-                        ?.getOrNull(
-                            2,
-                        )?.tabRenderer
-                        ?.endpoint
-                        ?.browseEndpoint,
+                lyricsEndpoint = lyricsEndpoint,
+                relatedEndpoint = relatedEndpoint,
                 continuation = playlistPanelRenderer.continuations?.getContinuation(),
                 endpoint = endpoint,
+                queueChips = queueChips,
             )
+        }
+
+    suspend fun songCounterpart(videoId: String): Result<SongItem?> =
+        runCatching {
+            val response =
+                innerTube
+                    .next(WEB_REMIX, videoId, null, null, null, null)
+                    .body<NextResponse>()
+            response.contents.singleColumnMusicWatchNextResultsRenderer
+                ?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs?.firstOrNull()
+                ?.tabRenderer?.content?.musicQueueRenderer?.content?.playlistPanelRenderer?.contents
+                .orEmpty()
+                .firstNotNullOfOrNull { content ->
+                    val wrapper = content.playlistPanelVideoWrapperRenderer ?: return@firstNotNullOfOrNull null
+                    val renderers =
+                        listOfNotNull(wrapper.primaryRenderer?.playlistPanelVideoRenderer) +
+                            wrapper.counterpart.orEmpty().mapNotNull { it.counterpartRenderer?.playlistPanelVideoRenderer }
+                    if (renderers.none { it.videoId == videoId }) return@firstNotNullOfOrNull null
+                    renderers
+                        .asSequence()
+                        .filter { it.videoId != videoId }
+                        .mapNotNull(NextPage::fromPlaylistPanelVideoRenderer)
+                        .firstOrNull { song ->
+                            song.endpoint
+                                ?.watchEndpointMusicSupportedConfigs
+                                ?.watchEndpointMusicConfig
+                                ?.musicVideoType == MUSIC_VIDEO_TYPE_ATV
+                        }
+                }
         }
 
     suspend fun lyrics(endpoint: BrowseEndpoint): Result<String?> =
         runCatching {
+            val androidMusicLyrics =
+                runCatching {
+                    extractAndroidMusicLyrics(
+                        innerTube.timedLyrics(endpoint.browseId, endpoint.params).body<JsonObject>(),
+                    )
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                }.getOrNull()
+            if (!androidMusicLyrics.isNullOrBlank()) return@runCatching androidMusicLyrics
+
             val response = innerTube.browse(WEB_REMIX, endpoint.browseId, endpoint.params).body<BrowseResponse>()
             response.contents
                 ?.sectionListRenderer
@@ -2376,8 +2450,67 @@ object YouTube {
                 ?.musicDescriptionShelfRenderer
                 ?.description
                 ?.runs
-                ?.firstOrNull()
-                ?.text
+                ?.joinToString(separator = "") { it.text }
+                ?.takeIf { it.isNotBlank() }
+        }
+
+    private data class ParsedLyricLine(
+        val text: String,
+        val startMs: Long?,
+    )
+
+    internal fun extractAndroidMusicLyrics(response: JsonObject): String? {
+        val timedLyricsArray = findTimedLyricsArray(response) ?: return null
+        val lines =
+            timedLyricsArray.mapNotNull { element ->
+                val obj = element as? JsonObject ?: return@mapNotNull null
+                val text =
+                    (obj["lyricLine"] as? JsonPrimitive)
+                        ?.contentOrNull
+                        ?.replace('\r', ' ')
+                        ?.replace('\n', ' ')
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                val startMs =
+                    ((obj["cueRange"] as? JsonObject)?.get("startTimeMilliseconds") as? JsonPrimitive)
+                        ?.contentOrNull
+                        ?.toLongOrNull()
+                ParsedLyricLine(text = text, startMs = startMs)
+            }
+        if (lines.isEmpty()) return null
+
+        val isSynced = lines.all { it.startMs != null } && lines.any { (it.startMs ?: 0L) > 0L }
+        if (!isSynced) {
+            return lines.joinToString("\n") { it.text }
+        }
+
+        return lines.joinToString("\n") { line ->
+            val startMs = requireNotNull(line.startMs).coerceAtLeast(0L)
+            "[%02d:%02d.%03d]%s".format(
+                Locale.US,
+                startMs / 60_000L,
+                (startMs / 1_000L) % 60L,
+                startMs % 1_000L,
+                line.text,
+            )
+        }
+    }
+
+    private fun findTimedLyricsArray(element: JsonElement): JsonArray? =
+        when (element) {
+            is JsonObject -> {
+                (element["timedLyricsData"] as? JsonArray)
+                    ?: element.values.firstNotNullOfOrNull(::findTimedLyricsArray)
+            }
+
+            is JsonArray -> {
+                element.firstNotNullOfOrNull(::findTimedLyricsArray)
+            }
+
+            else -> {
+                null
+            }
         }
 
     suspend fun related(endpoint: BrowseEndpoint): Result<RelatedPage> =
@@ -2500,6 +2633,19 @@ object YouTube {
                 }.jsonPrimitive.content
         }
 
+    suspend fun accountSessionIndex(authState: PlaybackAuthState = currentPlaybackAuthState()): Result<Int> =
+        runCatching {
+            check(authState.hasLoginCookie) { "YouTube login cookie is missing" }
+            val page = innerTube.getSignedInMusicPage(authState).bodyAsText()
+            check(SIGNED_IN_PAGE_REGEX.containsMatchIn(page)) { "YouTube Music did not accept the login cookie" }
+            SESSION_INDEX_REGEX
+                .find(page)
+                ?.groupValues
+                ?.get(1)
+                ?.toIntOrNull()
+                ?: throw IllegalStateException("YouTube Music session index is missing")
+        }
+
     suspend fun accountInfo(): Result<AccountInfo> =
         runCatching {
             val response = innerTube.accountMenu(WEB_REMIX).body<AccountMenuResponse>()
@@ -2515,6 +2661,77 @@ object YouTube {
             accountInfo ?: throw IllegalStateException("Failed to get account info - user may not be logged in")
         }
 
+    suspend fun accountBanner(channelHandle: String): Result<String?> =
+        runCatching {
+            val handle = channelHandle.trim().removePrefix("@")
+            require(handle.isNotBlank()) { "Missing account channel handle" }
+            val channelUrl = WEB.requestOrigin().toHttpUrl()
+                .newBuilder()
+                .addPathSegment("@$handle")
+                .build()
+                .toString()
+            val resolved = Json.parseToJsonElement(innerTube.resolveChannelUrl(channelUrl).bodyAsText())
+            val endpoint = checkNotNull(
+                resolved.jsonObjectOrNull()
+                    ?.get("endpoint").jsonObjectOrNull()
+                    ?.get("browseEndpoint").jsonObjectOrNull(),
+            ) { "Channel URL did not resolve to a browse endpoint" }
+            val browseId = checkNotNull(endpoint["browseId"]?.jsonPrimitiveOrNull()?.contentOrNull) {
+                "Missing channel browse ID"
+            }
+            require(browseId.startsWith("UC")) { "Resolved endpoint is not a channel" }
+            val params = endpoint["params"]?.jsonPrimitiveOrNull()?.contentOrNull
+            val response = Json.parseToJsonElement(innerTube.channelPage(browseId, params).bodyAsText())
+            val header = checkNotNull(response.jsonObjectOrNull()?.get("header").jsonObjectOrNull()) {
+                "Missing channel header"
+            }
+            val banner = when {
+                header["pageHeaderRenderer"] != null -> {
+                    val pageHeader = checkNotNull(
+                        header["pageHeaderRenderer"].jsonObjectOrNull()
+                            ?.get("content").jsonObjectOrNull()
+                            ?.get("pageHeaderViewModel").jsonObjectOrNull(),
+                    ) { "Invalid channel page header" }
+                    val imageBanner = pageHeader["banner"] ?: return@runCatching null
+                    checkNotNull(
+                        imageBanner.jsonObjectOrNull()
+                            ?.get("imageBannerViewModel").jsonObjectOrNull()
+                            ?.get("image").jsonObjectOrNull(),
+                    ) { "Invalid channel image banner" }
+                }
+
+                header["c4TabbedHeaderRenderer"] != null -> {
+                    val channelHeader = checkNotNull(header["c4TabbedHeaderRenderer"].jsonObjectOrNull()) {
+                        "Invalid channel header"
+                    }
+                    val imageBanner = channelHeader["banner"] ?: return@runCatching null
+                    checkNotNull(imageBanner.jsonObjectOrNull()) { "Invalid channel banner" }
+                }
+
+                else -> error("Unsupported channel header")
+            }
+            val images = checkNotNull((banner["sources"] ?: banner["thumbnails"]).jsonArrayOrNull()) {
+                "Missing channel banner images"
+            }
+            if (images.isEmpty()) return@runCatching null
+            images.asSequence()
+                .mapNotNull { image ->
+                    val item = image.jsonObjectOrNull() ?: return@mapNotNull null
+                    val rawUrl = item["url"]?.jsonPrimitiveOrNull()?.contentOrNull ?: return@mapNotNull null
+                    val url = (if (rawUrl.startsWith("//")) "https:$rawUrl" else rawUrl).toHttpUrlOrNull()
+                        ?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
+                        ?: return@mapNotNull null
+                    val width = item["width"]?.jsonPrimitiveOrNull()?.contentOrNull?.toIntOrNull()?.toLong() ?: 0L
+                    val height = item["height"]?.jsonPrimitiveOrNull()?.contentOrNull?.toIntOrNull()?.toLong() ?: 1L
+                    url.toString() to (width.coerceAtLeast(0L) * height.coerceAtLeast(0L))
+                }
+                .maxByOrNull { (_, area) -> area }
+                ?.first
+                ?: error("No valid HTTPS channel banner image")
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+        }
+
     suspend fun accountChannels(): Result<List<AccountChannel>> =
         runCatching {
             val response =
@@ -2523,7 +2740,7 @@ object YouTube {
                 )
 
             response
-                .objectsNamed("accountItemRenderer")
+                .objectsNamed(ACCOUNT_ITEM_KEYS)
                 .mapNotNull(::parseAccountChannel)
                 .sortedByDescending(AccountChannel::isSelected)
                 .distinctBy(AccountChannel::dataSyncId)
@@ -2539,14 +2756,14 @@ object YouTube {
 
             response.findMainAppWebDataSyncId()
                 ?: response
-                    .objectsNamed("accountItemRenderer")
+                    .objectsNamed(ACCOUNT_ITEM_KEYS)
                     .mapNotNull { renderer ->
                         val isDisabled = renderer.booleanValue("isDisabled") ?: false
                         val hasChannel = renderer.booleanValue("hasChannel") ?: true
                         if (isDisabled || !hasChannel) return@mapNotNull null
 
                         renderer["serviceEndpoint"]
-                            ?.findStringValue(setOf("datasyncId", "dataSyncId"))
+                            ?.findStringValue(DATA_SYNC_ID_KEYS)
                             ?.normalizeAccountChannelDataSyncId()
                             ?.let { dataSyncId ->
                                 dataSyncId to (renderer.booleanValue("isSelected") ?: false)
@@ -2590,21 +2807,21 @@ object YouTube {
             ?.jsonObjectOrNull()
             ?.get("mainAppWebResponseContext")
             ?.jsonObjectOrNull()
-            ?.get("dataSyncId")
+            ?.let { context -> context["datasyncId"] ?: context["dataSyncId"] }
             ?.jsonPrimitiveOrNull()
             ?.contentOrNull
             ?.normalizeAccountChannelDataSyncId()
 
-    private fun JsonElement.objectsNamed(name: String): Sequence<JsonObject> =
+    private fun JsonElement.objectsNamed(names: Set<String>): Sequence<JsonObject> =
         sequence {
             when (val element = this@objectsNamed) {
                 is JsonObject -> {
-                    element[name]?.jsonObjectOrNull()?.let { yield(it) }
-                    element.values.forEach { yieldAll(it.objectsNamed(name)) }
+                    names.forEach { name -> element[name]?.jsonObjectOrNull()?.let { yield(it) } }
+                    element.values.forEach { yieldAll(it.objectsNamed(names)) }
                 }
 
                 is kotlinx.serialization.json.JsonArray -> {
-                    element.forEach { yieldAll(it.objectsNamed(name)) }
+                    element.forEach { yieldAll(it.objectsNamed(names)) }
                 }
 
                 else -> {}
@@ -2646,12 +2863,6 @@ object YouTube {
     }
 
     private fun JsonElement.findDelegationValue(): String? {
-        val dataSyncKeys =
-            setOf(
-                "datasyncId",
-                "dataSyncId",
-                "datasyncIdToken",
-            )
         val directKeys =
             setOf(
                 "onBehalfOfUser",
@@ -2665,7 +2876,7 @@ object YouTube {
                 "selectedSerializedDelegationContext",
                 "serializedDelegationContext",
             )
-        return findStringValue(dataSyncKeys) ?: findStringValue(directKeys) ?: findStringValue(fallbackKeys)
+        return findStringValue(DATA_SYNC_ID_KEYS) ?: findStringValue(directKeys) ?: findStringValue(fallbackKeys)
     }
 
     private fun JsonElement.findStringValue(keys: Set<String>): String? =
@@ -2738,6 +2949,10 @@ object YouTube {
     private const val DEFAULT_PLAYLIST_EDIT_BATCH_SIZE = 50
 
     private val VISITOR_DATA_REGEX = Regex("^Cg[t|s]")
+    private val SIGNED_IN_PAGE_REGEX = Regex("\"LOGGED_IN\"\\s*:\\s*true")
+    private val SESSION_INDEX_REGEX = Regex("\"SESSION_INDEX\"\\s*:\\s*\"?(\\d+)")
+    private val ACCOUNT_ITEM_KEYS = setOf("accountItem", "accountItemRenderer")
+    private val DATA_SYNC_ID_KEYS = setOf("datasyncId", "dataSyncId", "datasyncIdToken")
 }
 
 private fun SectionListRenderer.Content.libraryItems(): List<YTItem> =
